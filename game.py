@@ -13,7 +13,7 @@ import moderngl
 import numpy as np
 import pygame
 
-VERSION = "1.1"
+VERSION = "1.2"
 SIZE, HEIGHT, CHUNK = 96, 40, 16
 SAVE = Path.home() / ".local/share/stratum/worlds/world2.json"
 OLD_SAVE = SAVE.with_name("world.json")
@@ -83,24 +83,73 @@ def mesh_chunk(world, cx, cz):
         if not len(cells):
             continue
         ids = core[tuple(cells.T)]
-        quad = np.array(corners, np.float32)[[0, 1, 2, 0, 2, 3]]
+        order = [0, 1, 2, 0, 2, 3]
+        base = cells + (x0 + 1 + nx, 1 + ny, z0 + 1 + nz)
+        t1, t2 = [a for a in range(3) if (nx, ny, nz)[a] == 0]
+        light = []
+        for corner in corners:
+            d1, d2 = np.zeros(3, int), np.zeros(3, int)
+            d1[t1], d2[t2] = 2 * corner[t1] - 1, 2 * corner[t2] - 1
+            hits = sum((pad[tuple((base + d).T)] != AIR).astype(np.float32)
+                       for d in (d1, d2, d1 + d2))
+            light.append(1.0 - 0.17 * hits)
+        light = np.stack(light, axis=1)[:, order]
+        quad = np.array(corners, np.float32)[order]
         pos = (cells + (x0, 0, z0))[:, None, :] + quad[None]
-        col = np.repeat((PALETTE[ids] * shade)[:, None, :], 6, axis=1)
-        out.append(np.concatenate([pos, col], axis=2).astype(np.float32).reshape(-1, 6))
+        col = PALETTE[ids][:, None, :] * (shade * light)[:, :, None]
+        mat = np.repeat(ids[:, None, None], 6, axis=1)
+        out.append(np.concatenate([pos, col, mat], axis=2).astype(np.float32).reshape(-1, 7))
     return np.concatenate(out) if out else None
 
 
 VS = """#version 330
-uniform mat4 mvp; in vec3 pos; in vec3 color; out vec3 c; out vec3 wp;
-void main(){ gl_Position = mvp * vec4(pos,1.0); c = color; wp = pos; }"""
+uniform mat4 mvp; in vec3 pos; in vec3 color; in float mat;
+out vec3 c; out vec3 wp; out float m;
+void main(){ gl_Position = mvp * vec4(pos,1.0); c = color; wp = pos; m = mat; }"""
 FS = """#version 330
-uniform vec3 eye; in vec3 c; in vec3 wp; out vec4 f;
+uniform vec3 eye; in vec3 c; in vec3 wp; in float m; out vec4 f;
+float hash(vec3 p){ return fract(sin(dot(p, vec3(12.9898,78.233,37.719))) * 43758.5453); }
 void main(){
   vec3 n = normalize(cross(dFdx(wp), dFdy(wp)));
-  vec3 cell = floor(wp * 8.0 - n * 0.01 * sign(dot(n, eye - wp)));
-  float r = fract(sin(dot(cell, vec3(12.9898,78.233,37.719))) * 43758.5453);
-  float fog = clamp((distance(wp, eye) - 40.0) / 45.0, 0.0, 1.0);
-  f = vec4(mix(c * (0.88 + 0.22 * r), vec3(0.62,0.78,0.95), fog), 1.0);
+  if (dot(n, eye - wp) < 0.0) n = -n;
+  vec3 q = wp - n * 0.01;
+  vec3 b = fract(q);
+  vec2 uv = abs(n.y) > 0.5 ? b.xz : (abs(n.x) > 0.5 ? b.zy : b.xy);
+  int id = int(m + 0.5);
+  float fine = hash(floor(q * 16.0)), coarse = hash(floor(q * 4.0));
+  vec3 col = c * (0.86 + 0.20 * fine + 0.08 * coarse);
+  if (id == 1 && n.y < 0.5 && b.y < 0.72 + 0.2 * hash(floor(q * 16.0).xzx))
+    col *= vec3(1.33, 0.50, 0.70);
+  if (id == 3 || id == 9) col *= 0.80 + 0.35 * coarse;
+  if (id == 4) col *= abs(n.y) > 0.5 ? 0.8 + 0.3 * step(0.5, fract(length(uv - 0.5) * 7.0))
+                                     : 0.75 + 0.4 * hash(floor(vec3(uv.x * 8.0, 1.0, 2.0)));
+  if (id == 5) col *= 0.60 + 0.70 * hash(floor(q * 8.0));
+  if (id == 7 && fract(uv.y * 4.0) < 0.1) col *= 0.6;
+  if (id == 8 && (fract(uv.y * 4.0) < 0.12 ||
+      fract(uv.x * 2.0 + 0.5 * floor(uv.y * 4.0)) < 0.06)) col = vec3(0.75) * c.r;
+  if (n.y > 0.5) col *= vec3(1.08, 1.03, 0.94); else col *= vec3(0.94, 0.97, 1.06);
+  float fog = clamp((distance(wp, eye) - 35.0) / 55.0, 0.0, 1.0);
+  f = vec4(mix(col, vec3(0.72,0.82,0.92), fog), 1.0);
+}"""
+SKY_VS = """#version 330
+out vec2 p;
+void main(){ p = vec2(gl_VertexID % 2, gl_VertexID / 2) * 2.0 - 1.0; gl_Position = vec4(p, 0.0, 1.0); }"""
+SKY_FS = """#version 330
+uniform mat4 inv; uniform float time; in vec2 p; out vec4 f;
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453); }
+float noise(vec2 p){ vec2 i = floor(p), u = fract(p); u = u*u*(3.0-2.0*u);
+  return mix(mix(hash(i), hash(i+vec2(1,0)), u.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), u.x), u.y); }
+void main(){
+  vec4 r = inv * vec4(p, 1.0, 1.0); vec3 d = normalize(r.xyz / r.w);
+  vec3 col = mix(vec3(0.72,0.82,0.92), vec3(0.27,0.49,0.83), pow(max(d.y, 0.0), 0.5));
+  float s = max(dot(d, normalize(vec3(0.4,0.6,-0.5))), 0.0);
+  col += vec3(1.0,0.9,0.7) * (pow(s, 800.0) * 1.5 + pow(s, 12.0) * 0.18);
+  if (d.y > 0.02) {
+    vec2 q = d.xz / d.y * 2.0 + time * 0.02;
+    float k = 0.55*noise(q) + 0.3*noise(q*2.3) + 0.15*noise(q*5.1);
+    col = mix(col, vec3(0.97), smoothstep(0.52, 0.75, k) * smoothstep(0.02, 0.2, d.y));
+  }
+  f = vec4(col, 1.0);
 }"""
 OV_VS = """#version 330
 out vec2 uv;
@@ -151,6 +200,8 @@ class Game:
         except pygame.error:
             self.click = None
         self.ov = self.ctx.program(vertex_shader=OV_VS, fragment_shader=OV_FS)
+        self.sky = self.ctx.program(vertex_shader=SKY_VS, fragment_shader=SKY_FS)
+        self.sky_vao = self.ctx.vertex_array(self.sky, [])
         self.ov_vao = self.ctx.vertex_array(self.ov, [])
         self.font = pygame.font.SysFont("mojangles,dejavusans", 22)
         self.big = pygame.font.SysFont("mojangles,dejavusans", 40)
@@ -163,6 +214,8 @@ class Game:
         self.grabbed = on
         pygame.event.set_grab(on)
         pygame.mouse.set_visible(not on)
+        if hasattr(pygame.mouse, "set_relative_mode"):
+            pygame.mouse.set_relative_mode(on)
         pygame.mouse.get_rel()
 
     def rebuild(self, cx, cz):
@@ -173,7 +226,7 @@ class Game:
         verts = mesh_chunk(self.world, cx, cz)
         if verts is not None:
             vbo = self.ctx.buffer(verts.tobytes())
-            vao = self.ctx.vertex_array(self.prog, [(vbo, "3f 3f", "pos", "color")])
+            vao = self.ctx.vertex_array(self.prog, [(vbo, "3f 3f 1f", "pos", "color", "mat")])
             self.meshes[(cx, cz)] = (vbo, vao)
 
     def solid(self, x, y, z):
@@ -230,8 +283,8 @@ class Game:
                 self.world[cell] = block
                 self.edits[f"{x},{y},{z}"] = block
                 cx, cz = x // CHUNK, z // CHUNK
-                for a, b in {(cx, cz), ((x - 1) // CHUNK, cz), ((x + 1) // CHUNK, cz),
-                             (cx, (z - 1) // CHUNK), (cx, (z + 1) // CHUNK)}:
+                for a, b in {((x + i) // CHUNK, (z + j) // CHUNK)
+                             for i in (-1, 0, 1) for j in (-1, 0, 1)}:
                     if 0 <= a < SIZE // CHUNK and 0 <= b < SIZE // CHUNK:
                         self.rebuild(a, b)
                 return
@@ -250,7 +303,13 @@ class Game:
         proj = np.array([[t * h / w, 0, 0, 0], [0, t, 0, 0],
                          [0, 0, (far + near) / (near - far), 2 * far * near / (near - far)],
                          [0, 0, -1, 0]])
-        self.ctx.clear(0.62, 0.78, 0.95)
+        self.ctx.clear(0.72, 0.82, 0.92)
+        self.ctx.disable(moderngl.DEPTH_TEST)
+        turn = view.copy()
+        turn[:3, 3] = 0
+        self.sky["inv"].write(np.linalg.inv(proj @ turn).T.astype("f4").tobytes())
+        self.sky["time"].value = time.time() - self.started
+        self.sky_vao.render(moderngl.TRIANGLE_STRIP, vertices=4)
         self.ctx.enable(moderngl.DEPTH_TEST)
         self.prog["mvp"].write((proj @ view).T.astype("f4").tobytes())
         self.prog["eye"].value = tuple(eye)
@@ -367,12 +426,12 @@ class Game:
                 for _, shade, corners in FACES:
                     for i in (0, 1, 2, 0, 2, 3):
                         pos = [(corners[i][a] - 0.5) * size[a] + offset[a] for a in range(3)]
-                        verts.extend(pos + [c * shade for c in color])
+                        verts.extend(pos + [c * shade for c in color] + [0])
             if self.hand:
                 self.hand[1].release()
                 self.hand[0].release()
             vbo = self.ctx.buffer(np.array(verts, "f4").tobytes())
-            self.hand = (vbo, self.ctx.vertex_array(self.prog, [(vbo, "3f 3f", "pos", "color")]))
+            self.hand = (vbo, self.ctx.vertex_array(self.prog, [(vbo, "3f 3f 1f", "pos", "color", "mat")]))
         jab = math.sin(math.pi * self.swing / 0.2)
         a, b = 0.25 - 0.6 * jab, 0.25
         rx = np.array([[1, 0, 0, 0], [0, math.cos(a), -math.sin(a), 0],
@@ -427,12 +486,17 @@ class Game:
                 elif e.type == pygame.KEYDOWN:
                     if (e.key == pygame.K_o and e.mod & pygame.KMOD_GUI) or e.key == pygame.K_F1:
                         self.open("overlay")
+                    elif e.key == pygame.K_F11:
+                        pygame.display.toggle_fullscreen()
+                        self.grab(self.grabbed)
                     elif e.key == pygame.K_ESCAPE:
                         self.open(self.screen or "pause")
                     elif e.key == pygame.K_b and self.screen in (None, "build"):
                         self.open("build")
                     elif pygame.K_1 <= e.key <= pygame.K_7:
                         self.index = e.key - pygame.K_1
+                elif e.type == pygame.WINDOWFOCUSLOST and not self.screen:
+                    self.open("pause")
                 elif e.type == pygame.MOUSEBUTTONDOWN:
                     if self.screen:
                         if e.button == 1:
@@ -467,6 +531,7 @@ class Game:
                 self.move(1, self.vy * dt)
 
             size = pygame.display.get_window_size()
+            self.ctx.viewport = (0, 0, *size)
             self.draw(*size)
             if self.shot:
                 self.save_screenshot(*size)

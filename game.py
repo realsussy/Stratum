@@ -4,13 +4,16 @@ import json
 import math
 import os
 import random
+import shutil
+import subprocess
+import time
 from pathlib import Path
 
 import moderngl
 import numpy as np
 import pygame
 
-VERSION = "1.0"
+VERSION = "1.1"
 SIZE, HEIGHT, CHUNK = 96, 40, 16
 SAVE = Path.home() / ".local/share/stratum/worlds/world.json"
 
@@ -98,8 +101,16 @@ HUD_FS = """#version 330
 in vec3 c; out vec4 f; void main(){ f = vec4(c,1.0); }"""
 
 
+OV_VS = """#version 330
+out vec2 uv;
+void main(){ uv = vec2(gl_VertexID % 2, gl_VertexID / 2); gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0); }"""
+OV_FS = """#version 330
+uniform sampler2D tex; in vec2 uv; out vec4 f; void main(){ f = texture(tex, uv); }"""
+
+
 class Game:
     def __init__(self):
+        os.environ["SDL_GRAB_KEYBOARD"] = "1"  # let Super+O reach the game
         pygame.init()
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
         pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
@@ -126,6 +137,13 @@ class Game:
         self.yaw, self.pitch, self.vy = 0.0, 0.0, 0.0
         self.ground = False
         self.slot = TURF
+        self.ov = self.ctx.program(vertex_shader=OV_VS, fragment_shader=OV_FS)
+        self.ov_vao = self.ctx.vertex_array(self.ov, [])
+        self.font = pygame.font.SysFont("mojangles,dejavusans", 22)
+        self.big = pygame.font.SysFont("mojangles,dejavusans", 40)
+        self.overlay_open, self.buttons, self.message = False, [], ""
+        self.shot, self.quit = False, False
+        self.started = time.time()
         self.grab(True)
 
     def grab(self, on):
@@ -247,6 +265,63 @@ class Game:
         vao.release()
         vbo.release()
 
+    def toggle_overlay(self):
+        self.overlay_open = not self.overlay_open
+        self.message = ""
+        self.grab(not self.overlay_open)
+
+    def draw_overlay(self, w, h):
+        surf = pygame.Surface((w, h), pygame.SRCALPHA)
+        surf.fill((10, 14, 18, 185))
+
+        def text(font, value, center):
+            img = font.render(value, True, (255, 255, 255))
+            surf.blit(img, img.get_rect(center=center))
+
+        minutes = int(time.time() - self.started) // 60
+        text(self.big, "Stratum", (w // 2, h // 2 - 170))
+        text(self.font, f"{time.strftime('%H:%M')}    Session: {minutes} min",
+             (w // 2, h // 2 - 120))
+        self.buttons = []
+        for i, (label, action) in enumerate((
+                ("Resume", self.toggle_overlay), ("Screenshot", self.screenshot),
+                ("Open OBS", self.obs), ("Save and quit", self.stop))):
+            rect = pygame.Rect(0, 0, 320, 48)
+            rect.center = (w // 2, h // 2 - 50 + i * 60)
+            hover = rect.collidepoint(pygame.mouse.get_pos())
+            pygame.draw.rect(surf, (95, 143, 78) if hover else (50, 61, 70), rect)
+            text(self.font, label, rect.center)
+            self.buttons.append((rect, action))
+        text(self.font, self.message, (w // 2, h // 2 + 210))
+        tex = self.ctx.texture((w, h), 4, pygame.image.tobytes(surf, "RGBA", True))
+        tex.use()
+        self.ctx.enable(moderngl.BLEND)
+        self.ov_vao.render(moderngl.TRIANGLE_STRIP, vertices=4)
+        self.ctx.disable(moderngl.BLEND)
+        tex.release()
+
+    def screenshot(self):
+        self.shot = True
+
+    def save_screenshot(self, w, h):
+        folder = Path.home() / "Pictures/Stratum"
+        folder.mkdir(parents=True, exist_ok=True)
+        img = pygame.image.frombuffer(self.ctx.screen.read(viewport=(0, 0, w, h)), (w, h), "RGB")
+        pygame.image.save(pygame.transform.flip(img, False, True),
+                          str(folder / time.strftime("%Y%m%d-%H%M%S.png")))
+        self.message = "Saved to Pictures/Stratum"
+        self.shot = False
+
+    def obs(self):
+        if shutil.which("obs"):
+            subprocess.Popen(["obs"])
+            self.message = "Opening OBS"
+        else:
+            self.message = "Install OBS from the launcher's Settings"
+
+    def stop(self):
+        self.quit = True
+
     def save(self):
         SAVE.parent.mkdir(parents=True, exist_ok=True)
         tmp = SAVE.with_suffix(".tmp")
@@ -263,12 +338,22 @@ class Game:
                 if e.type == pygame.QUIT:
                     running = False
                 elif e.type == pygame.KEYDOWN:
-                    if e.key == pygame.K_ESCAPE:
+                    if (e.key == pygame.K_o and e.mod & pygame.KMOD_GUI) or e.key == pygame.K_F1:
+                        self.toggle_overlay()
+                    elif self.overlay_open:
+                        if e.key == pygame.K_ESCAPE:
+                            self.toggle_overlay()
+                    elif e.key == pygame.K_ESCAPE:
                         self.grab(not self.grabbed)
                     elif pygame.K_1 <= e.key <= pygame.K_7:
                         self.slot = e.key - pygame.K_0
                 elif e.type == pygame.MOUSEBUTTONDOWN:
-                    if not self.grabbed:
+                    if self.overlay_open:
+                        if e.button == 1:
+                            for rect, action in self.buttons:
+                                if rect.collidepoint(e.pos):
+                                    action()
+                    elif not self.grabbed:
                         self.grab(True)
                     elif e.button in (1, 3):
                         self.edit(e.button == 3)
@@ -291,7 +376,13 @@ class Game:
                 self.vy = max(self.vy - 24 * dt, -18)
                 self.move(1, self.vy * dt)
 
-            self.draw(*pygame.display.get_window_size())
+            size = pygame.display.get_window_size()
+            self.draw(*size)
+            if self.shot:
+                self.save_screenshot(*size)
+            if self.overlay_open:
+                self.draw_overlay(*size)
+            running = running and not self.quit
             pygame.display.set_caption(f"Stratum {VERSION} - {NAMES[self.slot]}")
             pygame.display.flip()
         self.save()

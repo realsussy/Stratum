@@ -13,7 +13,7 @@ import moderngl
 import numpy as np
 import pygame
 
-VERSION = "1.2"
+VERSION = "1.3"
 SIZE, HEIGHT, CHUNK = 96, 40, 16
 SAVE = Path.home() / ".local/share/stratum/worlds/world2.json"
 OLD_SAVE = SAVE.with_name("world.json")
@@ -26,6 +26,16 @@ COLORS = {
 }
 NAMES = {TURF: "Turf", SOIL: "Soil", ROCK: "Rock", WOOD: "Wood",
          LEAF: "Leaves", SAND: "Sand", PLANK: "Planks"}
+
+SETTINGS = SAVE.parent.parent / "settings.json"
+ACTIONS = [("forward", "Forward"), ("back", "Back"), ("left", "Left"), ("right", "Right"),
+           ("jump", "Jump / up"), ("sprint", "Sprint / down"), ("break", "Break"),
+           ("place", "Place"), ("build", "Build menu"), ("fly", "Toggle flying")]
+DEFAULT_BINDS = {
+    "forward": ["key", pygame.K_w], "back": ["key", pygame.K_s], "left": ["key", pygame.K_a],
+    "right": ["key", pygame.K_d], "jump": ["key", pygame.K_SPACE],
+    "sprint": ["key", pygame.K_LSHIFT], "break": ["mouse", 1], "place": ["mouse", 3],
+    "build": ["key", pygame.K_b], "fly": ["key", pygame.K_f]}
 
 
 def generate(seed):
@@ -189,25 +199,19 @@ class Game:
         self.hotbar, self.index = list(range(1, 8)), 0
         self.screen, self.ui_key, self.ui_tex = None, None, None
         self.hand_block, self.hand = None, None
-        self.swing, self.walk, self.muted = 0.0, 0.0, False
-        try:  # the click is generated here, so no sound files are needed
-            pygame.mixer.init(44100, -16, 1)
-            t = np.arange(1800) / 44100
-            wave = (np.sin(2 * math.pi * 900 * t) * np.exp(-t * 160) * 14000).astype(np.int16)
-            if pygame.mixer.get_init()[2] > 1:
-                wave = np.repeat(wave[:, None], pygame.mixer.get_init()[2], axis=1)
-            self.click = pygame.sndarray.make_sound(np.ascontiguousarray(wave))
-        except pygame.error:
-            self.click = None
-        self.ov = self.ctx.program(vertex_shader=OV_VS, fragment_shader=OV_FS)
-        self.sky = self.ctx.program(vertex_shader=SKY_VS, fragment_shader=SKY_FS)
-        self.sky_vao = self.ctx.vertex_array(self.sky, [])
-        self.ov_vao = self.ctx.vertex_array(self.ov, [])
-        self.font = pygame.font.SysFont("mojangles,dejavusans", 22)
-        self.big = pygame.font.SysFont("mojangles,dejavusans", 40)
+        self.swing, self.walk = 0.0, 0.0
+        self.sounds = self.make_sounds()
+        prefs = json.loads(SETTINGS.read_text()) if SETTINGS.exists() else {}
+        self.reset_controls()
+        self.binds.update(prefs.get("binds", {}))
+        self.muted = prefs.get("muted", False)
+        self.mode, self.inv = data.get("mode", "creative"), data.get("inv", {})
+        self.rules = {"flying": True, "fast": False, "moon": False, **data.get("rules", {})}
+        self.flying, self.waiting, self.confirm, self.arm = False, None, False, None
         self.buttons, self.message = [], ""
         self.shot, self.quit = False, False
         self.started = time.time()
+        self.icons = self.make_icons()
         self.grab(True)
 
     def grab(self, on):
@@ -272,6 +276,8 @@ class Game:
                 if place:
                     if prev is None or prev in self.box(self.pos):
                         return
+                    if self.mode == "survival" and not self.inv.get(str(self.slot)):
+                        return
                     cell, block = prev, self.slot
                 else:
                     if y == 0:
@@ -280,6 +286,14 @@ class Game:
                 x, y, z = cell
                 if not (0 <= x < SIZE and 0 <= y < HEIGHT and 0 <= z < SIZE):
                     return
+                old = int(self.world[cell])
+                if self.mode == "survival":
+                    item = str(block or old)
+                    self.inv[item] = self.inv.get(item, 0) + (-1 if block else 1)
+                kind = block or old
+                material = ("wood" if kind in (WOOD, PLANK) else
+                            "soft" if kind in (TURF, SOIL, LEAF, SAND, 10) else "stone")
+                self.sound(material + ("place" if block else "break"))
                 self.world[cell] = block
                 self.edits[f"{x},{y},{z}"] = block
                 cx, cz = x // CHUNK, z // CHUNK
@@ -321,18 +335,42 @@ class Game:
     def slot(self):
         return self.hotbar[self.index]
 
-    def sound(self):
-        if self.click and not self.muted:
-            self.click.play()
+    def sound(self, name="click"):
+        if name in self.sounds and not self.muted:
+            self.sounds[name].play()
+
+    def make_sounds(self):
+        try:  # generated here, so no sound files are needed
+            pygame.mixer.init(44100, -16, 1)
+            channels = pygame.mixer.get_init()[2]
+            rng = np.random.default_rng(1)
+
+            def make(wave):
+                wave = (wave / np.abs(wave).max() * 12000).astype(np.int16)
+                if channels > 1:
+                    wave = np.repeat(wave[:, None], channels, axis=1)
+                return pygame.sndarray.make_sound(np.ascontiguousarray(wave))
+            t = np.arange(1800) / 44100
+            sounds = {"click": make(np.sin(2 * math.pi * 900 * t) * np.exp(-t * 160))}
+            for material, smooth in (("stone", 3), ("wood", 10), ("soft", 28)):
+                for action, length, decay in (("break", 9000, 22), ("place", 3500, 70)):
+                    noise = np.convolve(rng.uniform(-1, 1, length), np.ones(smooth) / smooth, "same")
+                    sounds[material + action] = make(noise * np.exp(-np.arange(length) / 44100 * decay))
+            return sounds
+        except pygame.error:
+            return {}
+
+    def goto(self, name):
+        self.screen, self.message, self.waiting, self.confirm = name, "", None, False
+        self.ui_key = None
+        self.grab(name is None)
 
     def open(self, name):
-        self.screen = None if self.screen == name else name
-        self.message = ""
-        self.grab(self.screen is None)
+        self.goto(None if self.screen == name else name)
         self.sound()
 
     def resume(self):
-        self.open(self.screen)
+        self.goto(None)
 
     def pick(self, block):
         self.hotbar[self.index] = block
@@ -340,20 +378,130 @@ class Game:
 
     def mute(self):
         self.muted = not self.muted
-        self.sound()
+
+    def set_mode(self):
+        self.mode = "survival" if self.mode == "creative" else "creative"
+        self.flying = False
+
+    def flip(self, name):
+        self.rules[name] = not self.rules[name]
+        self.flying = self.flying and self.rules["flying"]
+
+    def new_world(self):
+        if not self.confirm:
+            self.confirm = True
+            self.message = "Click again to erase this world"
+            return
+        self.seed, self.edits, self.inv = random.randrange(10**9), {}, {}
+        self.world = generate(self.seed)
+        for cx in range(SIZE // CHUNK):
+            for cz in range(SIZE // CHUNK):
+                self.rebuild(cx, cz)
+        top = np.nonzero(self.world[48, :, 48])[0][-1]
+        self.pos, self.vy = np.array([48.5, top + 1.0, 48.5]), 0.0
+        self.confirm, self.message = False, "New world created"
+
+    def bind(self, code):
+        self.binds[self.waiting] = code
+        self.waiting = None
+        self.ui_key = None
+        self.save_settings()
+
+    def left_handed(self):
+        self.binds["break"], self.binds["place"] = self.binds["place"], self.binds["break"]
+
+    def reset_controls(self):
+        self.binds = {k: list(v) for k, v in DEFAULT_BINDS.items()}
+
+    def save_settings(self):
+        SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS.write_text(json.dumps({"binds": self.binds, "muted": self.muted}))
+
+    def bind_name(self, name):
+        kind, code = self.binds[name]
+        if kind == "key":
+            return pygame.key.name(code).title()
+        return {1: "Left click", 2: "Middle click", 3: "Right click"}.get(code, f"Mouse {code}")
+
+    def held(self, name):
+        kind, code = self.binds[name]
+        if kind == "key":
+            return pygame.key.get_pressed()[code]
+        index = {1: 0, 2: 1, 3: 2, 6: 3, 7: 4}.get(code)
+        return index is not None and pygame.mouse.get_pressed(5)[index]
+
+    def cube_vao(self, block):
+        verts = []
+        for _, shade, corners in FACES:
+            for i in (0, 1, 2, 0, 2, 3):
+                verts.extend([*corners[i], *(c * shade for c in COLORS[block]), block])
+        vbo = self.ctx.buffer(np.array(verts, "f4").tobytes())
+        return vbo, self.ctx.vertex_array(self.prog, [(vbo, "3f 3f 1f", "pos", "color", "mat")])
+
+    def make_icons(self):
+        """Draw every block with the world's own shader, so icons match the game."""
+        cos, sin = math.cos, math.sin
+        a, b = 0.6155, -math.pi / 4
+        rx = np.array([[1, 0, 0], [0, cos(a), -sin(a)], [0, sin(a), cos(a)]])
+        ry = np.array([[cos(b), 0, sin(b)], [0, 1, 0], [-sin(b), 0, cos(b)]])
+        turn = rx @ ry
+        m = np.identity(4)
+        m[:3, :3] = np.diag([1.15, 1.15, -0.5]) @ turn
+        m[:3, 3] = -m[:3, :3] @ (0.5, 0.5, 0.5)
+        fbo = self.ctx.simple_framebuffer((96, 96), components=4)
+        fbo.use()
+        icons = {}
+        for block in COLORS:
+            fbo.clear(0, 0, 0, 0)
+            self.ctx.enable(moderngl.DEPTH_TEST)
+            self.prog["mvp"].write(m.T.astype("f4").tobytes())
+            self.prog["eye"].value = tuple(turn.T @ (0, 0, 10) + 0.5)
+            vbo, vao = self.cube_vao(block)
+            vao.render()
+            vao.release()
+            vbo.release()
+            img = pygame.image.frombuffer(fbo.read(components=4), (96, 96), "RGBA")
+            icons[block] = pygame.transform.flip(img, False, True)
+        fbo.release()
+        self.ctx.screen.use()
+        return icons
 
     def cube(self, surf, cx, cy, r, block):
-        def shade(k):
-            return [int(v * 255 * k) for v in COLORS[block]]
-        h = r // 2
-        pygame.draw.polygon(surf, shade(1.0), [(cx, cy - r), (cx + r, cy - h), (cx, cy), (cx - r, cy - h)])
-        pygame.draw.polygon(surf, shade(0.75), [(cx - r, cy - h), (cx, cy), (cx, cy + r), (cx - r, cy + h)])
-        pygame.draw.polygon(surf, shade(0.55), [(cx + r, cy - h), (cx, cy), (cx, cy + r), (cx + r, cy + h)])
+        img = pygame.transform.smoothscale(self.icons[block], (2 * r + 4, 2 * r + 4))
+        surf.blit(img, img.get_rect(center=(cx, cy)))
+
+    def menu_items(self):
+        back = ("Back", lambda: self.goto("pause"))
+        if self.screen == "pause":
+            return "Paused", [
+                ("Resume", self.resume), ("Settings", lambda: self.goto("settings")),
+                ("Sound: off" if self.muted else "Sound: on", self.mute),
+                ("Save and quit", self.stop)]
+        if self.screen == "settings":
+            rules = self.rules
+            return "Settings", [
+                (f"Gamemode: {self.mode}", self.set_mode),
+                (f"Flying: {'on' if rules['flying'] else 'off'}", lambda: self.flip("flying")),
+                (f"Fast walking: {'on' if rules['fast'] else 'off'}", lambda: self.flip("fast")),
+                (f"Low gravity: {'on' if rules['moon'] else 'off'}", lambda: self.flip("moon")),
+                ("Controls", lambda: self.goto("controls")),
+                ("New world", self.new_world), back]
+        if self.screen == "controls":
+            items = [(f"{label}: {'press...' if self.waiting == name else self.bind_name(name)}",
+                      lambda n=name: setattr(self, "waiting", n))
+                     for name, label in ACTIONS]
+            return "Controls", items + [
+                ("Swap for left hand", self.left_handed), ("Reset controls", self.reset_controls),
+                ("Back", lambda: self.goto("settings"))]
+        minutes = int(time.time() - self.started) // 60
+        return f"{time.strftime('%H:%M')}   Session: {minutes} min", [
+            ("Resume", self.resume), ("Screenshot", self.screenshot),
+            ("Open OBS", self.obs), ("Save and quit", self.stop)]
 
     def draw_ui(self, w, h):
         mouse = pygame.mouse.get_pos() if self.screen else None
         key = (w, h, self.screen, tuple(self.hotbar), self.index, mouse, self.message,
-               self.muted, int(time.time()) // 60)
+               self.mode, tuple(self.inv.items()), int(time.time()) // 60)
         if key != self.ui_key:
             self.ui_key = key
             surf = pygame.Surface((w, h), pygame.SRCALPHA)
@@ -369,6 +517,10 @@ class Game:
                 text(self.font, label, rect.center)
                 self.buttons.append((rect, action))
 
+            def count(block, pos):
+                if self.mode == "survival":
+                    text(self.font, str(self.inv.get(str(block), 0)), pos)
+
             if self.screen is None:
                 pygame.draw.rect(surf, (255, 255, 255), (w // 2 - 10, h // 2 - 1, 20, 3))
                 pygame.draw.rect(surf, (255, 255, 255), (w // 2 - 1, h // 2 - 10, 3, 20))
@@ -378,35 +530,30 @@ class Game:
                     pygame.draw.rect(surf, (20, 26, 32, 190), box)
                     if i == self.index:
                         pygame.draw.rect(surf, (255, 255, 255), box, 3)
-                    self.cube(surf, x, h - 43, 21, block)
+                    self.cube(surf, x, h - 43, 22, block)
+                    count(block, (x + 14, h - 27))
                 text(self.font, NAMES[self.slot], (w // 2, h - 92))
             else:
                 surf.fill((10, 14, 18, 185))
-            if self.screen == "build":
-                text(self.big, "Build", (w // 2, h // 2 - 190))
-                for n, block in enumerate(COLORS):
-                    rect = pygame.Rect(0, 0, 100, 100)
-                    rect.center = (w // 2 + (n % 4 - 1.5) * 112, h // 2 - 100 + n // 4 * 108)
-                    button(rect, lambda b=block: self.pick(b))
-                    self.cube(surf, rect.centerx, rect.centery - 10, 28, block)
-                    text(self.font, NAMES[block], (rect.centerx, rect.bottom - 14))
-            elif self.screen:
-                if self.screen == "pause":
-                    title, items = "Paused", (
-                        ("Resume", self.resume),
-                        ("Sound: off" if self.muted else "Sound: on", self.mute),
-                        ("Save and quit", self.stop))
+                if self.screen == "build":
+                    text(self.big, "Build", (w // 2, h // 2 - 190))
+                    for n, block in enumerate(COLORS):
+                        rect = pygame.Rect(0, 0, 100, 100)
+                        rect.center = (w // 2 + (n % 4 - 1.5) * 112, h // 2 - 100 + n // 4 * 108)
+                        button(rect, lambda b=block: self.pick(b))
+                        self.cube(surf, rect.centerx, rect.centery - 10, 30, block)
+                        count(block, (rect.right - 18, rect.top + 14))
+                        text(self.font, NAMES[block], (rect.centerx, rect.bottom - 14))
                 else:
-                    minutes = int(time.time() - self.started) // 60
-                    title = f"{time.strftime('%H:%M')}   Session: {minutes} min"
-                    items = (("Resume", self.resume), ("Screenshot", self.screenshot),
-                             ("Open OBS", self.obs), ("Save and quit", self.stop))
-                text(self.big, title, (w // 2, h // 2 - 130))
-                for i, (label, action) in enumerate(items):
-                    rect = pygame.Rect(0, 0, 320, 48)
-                    rect.center = (w // 2, h // 2 - 50 + i * 60)
-                    button(rect, action, label)
-                text(self.font, self.message, (w // 2, h // 2 + 210))
+                    title, items = self.menu_items()
+                    text(self.big, title, (w // 2, h // 2 - 200))
+                    columns = 2 if len(items) > 4 else 1
+                    for i, (label, action) in enumerate(items):
+                        rect = pygame.Rect(0, 0, 340, 44)
+                        rect.center = (w // 2 + (i % columns - (columns - 1) / 2) * 352,
+                                       h // 2 - 130 + i // columns * 54)
+                        button(rect, action, label)
+                    text(self.font, self.message, (w // 2, h // 2 + 270))
             if self.ui_tex:
                 self.ui_tex.release()
             self.ui_tex = self.ctx.texture((w, h), 4, pygame.image.tobytes(surf, "RGBA", True))
@@ -419,19 +566,19 @@ class Game:
     def draw_hand(self, proj):
         if self.hand_block != self.slot:
             self.hand_block = self.slot
-            verts = []
-            for size, offset, color in (
-                    ((0.16, 0.16, 0.7), (0, 0, 0), (0.87, 0.66, 0.50)),
-                    ((0.2, 0.2, 0.2), (0, 0.09, -0.4), COLORS[self.slot])):
-                for _, shade, corners in FACES:
-                    for i in (0, 1, 2, 0, 2, 3):
-                        pos = [(corners[i][a] - 0.5) * size[a] + offset[a] for a in range(3)]
-                        verts.extend(pos + [c * shade for c in color] + [0])
             if self.hand:
                 self.hand[1].release()
                 self.hand[0].release()
+            self.hand = self.cube_vao(self.slot)
+        if not self.arm:
+            verts = []
+            for _, shade, corners in FACES:
+                for i in (0, 1, 2, 0, 2, 3):
+                    verts.extend([(corners[i][0] - 0.5) * 0.16, (corners[i][1] - 0.5) * 0.16,
+                                  (corners[i][2] - 0.5) * 0.7,
+                                  0.87 * shade, 0.66 * shade, 0.50 * shade, 0])
             vbo = self.ctx.buffer(np.array(verts, "f4").tobytes())
-            self.hand = (vbo, self.ctx.vertex_array(self.prog, [(vbo, "3f 3f 1f", "pos", "color", "mat")]))
+            self.arm = (vbo, self.ctx.vertex_array(self.prog, [(vbo, "3f 3f 1f", "pos", "color", "mat")]))
         jab = math.sin(math.pi * self.swing / 0.2)
         a, b = 0.25 - 0.6 * jab, 0.25
         rx = np.array([[1, 0, 0, 0], [0, math.cos(a), -math.sin(a), 0],
@@ -442,9 +589,13 @@ class Game:
         model[:3, 3] = (0.46 - 0.1 * jab, -0.4 + 0.02 * math.sin(self.walk), -0.8)
         near = proj.copy()
         near[2] = 0.01 * proj[2] - 0.99 * proj[3]  # keep the hand in front of blocks
-        self.prog["mvp"].write((near @ model).T.astype("f4").tobytes())
-        self.prog["eye"].value = (0.0, 0.0, 0.0)
-        self.hand[1].render()
+        held = np.identity(4)
+        held[:3, :3] *= 0.2
+        held[:3, 3] = (-0.1, -0.01, -0.5)
+        for vao, m in ((self.arm[1], model), (self.hand[1], model @ held)):
+            self.prog["mvp"].write((near @ m).T.astype("f4").tobytes())
+            self.prog["eye"].value = tuple(np.linalg.inv(m)[:3, 3])
+            vao.render()
 
     def screenshot(self):
         self.shot = True
@@ -472,7 +623,8 @@ class Game:
         SAVE.parent.mkdir(parents=True, exist_ok=True)
         tmp = SAVE.with_suffix(".tmp")
         tmp.write_text(json.dumps({"seed": self.seed, "edits": self.edits,
-                                   "pos": self.pos.tolist()}))
+                                   "pos": self.pos.tolist(), "mode": self.mode,
+                                   "rules": self.rules, "inv": self.inv}))
         os.replace(tmp, SAVE)
 
     def run(self):
@@ -481,53 +633,74 @@ class Game:
         while running:
             dt = min(clock.tick(60) / 1000, 0.05)
             for e in pygame.event.get():
+                code = None
                 if e.type == pygame.QUIT:
                     running = False
+                elif e.type == pygame.WINDOWFOCUSLOST and not self.screen:
+                    self.goto("pause")
+                elif e.type == pygame.MOUSEWHEEL:
+                    self.index = (self.index - e.y) % 7
                 elif e.type == pygame.KEYDOWN:
-                    if (e.key == pygame.K_o and e.mod & pygame.KMOD_GUI) or e.key == pygame.K_F1:
+                    if self.waiting:
+                        if e.key == pygame.K_ESCAPE:
+                            self.waiting, self.ui_key = None, None
+                        else:
+                            self.bind(["key", e.key])
+                    elif (e.key == pygame.K_o and e.mod & pygame.KMOD_GUI) or e.key == pygame.K_F1:
                         self.open("overlay")
                     elif e.key == pygame.K_F11:
                         pygame.display.toggle_fullscreen()
                         self.grab(self.grabbed)
                     elif e.key == pygame.K_ESCAPE:
                         self.open(self.screen or "pause")
-                    elif e.key == pygame.K_b and self.screen in (None, "build"):
-                        self.open("build")
-                    elif pygame.K_1 <= e.key <= pygame.K_7:
-                        self.index = e.key - pygame.K_1
-                elif e.type == pygame.WINDOWFOCUSLOST and not self.screen:
-                    self.open("pause")
-                elif e.type == pygame.MOUSEBUTTONDOWN:
-                    if self.screen:
-                        if e.button == 1:
-                            for rect, action in self.buttons:
-                                if rect.collidepoint(e.pos):
-                                    self.sound()
-                                    action()
-                                    break
-                    elif e.button in (1, 3):
+                    else:
+                        code = ["key", e.key]
+                        if pygame.K_1 <= e.key <= pygame.K_7:
+                            self.index = e.key - pygame.K_1
+                elif e.type == pygame.MOUSEBUTTONDOWN and e.button not in (4, 5):
+                    if self.waiting:
+                        self.bind(["mouse", e.button])
+                    elif self.screen and e.button in (1, 3):
+                        for rect, action in self.buttons:
+                            if rect.collidepoint(e.pos):
+                                self.sound()
+                                action()
+                                self.ui_key = None
+                                self.save_settings()
+                                break
+                    else:
+                        code = ["mouse", e.button]
+                if code == self.binds["build"] and self.screen in (None, "build"):
+                    self.open("build")
+                elif code and not self.screen:
+                    if code in (self.binds["break"], self.binds["place"]):
                         self.swing = 0.2
-                        self.edit(e.button == 3)
-                elif e.type == pygame.MOUSEWHEEL:
-                    self.index = (self.index - e.y) % 7
+                        self.edit(code == self.binds["place"])
+                    elif (code == self.binds["fly"] and self.mode == "creative"
+                          and self.rules["flying"]):
+                        self.flying, self.vy = not self.flying, 0.0
 
             self.swing = max(0.0, self.swing - dt)
             if self.grabbed:
                 dx, dy = pygame.mouse.get_rel()
                 self.yaw += dx * 0.0025
                 self.pitch = max(-1.55, min(1.55, self.pitch - dy * 0.0025))
-                k = pygame.key.get_pressed()
-                fwd = k[pygame.K_w] - k[pygame.K_s]
-                side = k[pygame.K_d] - k[pygame.K_a]
-                speed = (8 if k[pygame.K_LSHIFT] else 5) * dt / (math.hypot(fwd, side) or 1)
+                fwd = self.held("forward") - self.held("back")
+                side = self.held("right") - self.held("left")
+                sprint, jump = self.held("sprint"), self.held("jump")
+                base = 5 * (1.6 if self.rules["fast"] else 1) * (1.6 if sprint and not self.flying else 1)
+                speed = base * (2 if self.flying else 1) * dt / (math.hypot(fwd, side) or 1)
                 s, c = math.sin(self.yaw), math.cos(self.yaw)
                 if (fwd or side) and self.ground:
                     self.walk += dt * 10
                 self.move(0, (fwd * s + side * c) * speed)
                 self.move(2, (-fwd * c + side * s) * speed)
-                if k[pygame.K_SPACE] and self.ground:
-                    self.vy = 8.0
-                self.vy = max(self.vy - 24 * dt, -18)
+                if self.flying:
+                    self.vy = (jump - sprint) * 9.0
+                else:
+                    if jump and self.ground:
+                        self.vy = 8.0
+                    self.vy = max(self.vy - (10 if self.rules["moon"] else 24) * dt, -18)
                 self.move(1, self.vy * dt)
 
             size = pygame.display.get_window_size()
@@ -537,9 +710,10 @@ class Game:
                 self.save_screenshot(*size)
             self.draw_ui(*size)
             running = running and not self.quit
-            pygame.display.set_caption(f"Stratum {VERSION} - {NAMES[self.slot]}")
+            pygame.display.set_caption(f"Stratum {VERSION}")
             pygame.display.flip()
         self.save()
+        self.save_settings()
         pygame.quit()
 
 

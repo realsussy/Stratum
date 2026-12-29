@@ -200,6 +200,12 @@ class Game:
         self.screen, self.ui_key, self.ui_tex = None, None, None
         self.hand_block, self.hand = None, None
         self.swing, self.walk = 0.0, 0.0
+        self.ov = self.ctx.program(vertex_shader=OV_VS, fragment_shader=OV_FS)
+        self.sky = self.ctx.program(vertex_shader=SKY_VS, fragment_shader=SKY_FS)
+        self.sky_vao = self.ctx.vertex_array(self.sky, [])
+        self.ov_vao = self.ctx.vertex_array(self.ov, [])
+        self.font = pygame.font.SysFont("mojangles,dejavusans", 22)
+        self.big = pygame.font.SysFont("mojangles,dejavusans", 40)
         self.sounds = self.make_sounds()
         prefs = json.loads(SETTINGS.read_text()) if SETTINGS.exists() else {}
         self.reset_controls()

@@ -3,6 +3,10 @@
 import json
 import math
 import os
+import queue
+import socket
+import sys
+import threading
 import random
 import shutil
 import subprocess
@@ -13,7 +17,7 @@ import moderngl
 import numpy as np
 import pygame
 
-VERSION = "1.3"
+VERSION = "1.4"
 SIZE, HEIGHT, CHUNK = 96, 40, 16
 SAVE = Path.home() / ".local/share/stratum/worlds/world2.json"
 OLD_SAVE = SAVE.with_name("world.json")
@@ -30,12 +34,13 @@ NAMES = {TURF: "Turf", SOIL: "Soil", ROCK: "Rock", WOOD: "Wood",
 SETTINGS = SAVE.parent.parent / "settings.json"
 ACTIONS = [("forward", "Forward"), ("back", "Back"), ("left", "Left"), ("right", "Right"),
            ("jump", "Jump / up"), ("sprint", "Sprint / down"), ("break", "Break"),
-           ("place", "Place"), ("build", "Build menu"), ("fly", "Toggle flying")]
+           ("place", "Place"), ("build", "Build menu"), ("fly", "Toggle flying"), ("inventory", "Inventory")]
 DEFAULT_BINDS = {
     "forward": ["key", pygame.K_w], "back": ["key", pygame.K_s], "left": ["key", pygame.K_a],
     "right": ["key", pygame.K_d], "jump": ["key", pygame.K_SPACE],
     "sprint": ["key", pygame.K_LSHIFT], "break": ["mouse", 1], "place": ["mouse", 3],
-    "build": ["key", pygame.K_b], "fly": ["key", pygame.K_f]}
+    "build": ["key", pygame.K_b], "fly": ["key", pygame.K_f],
+    "inventory": ["key", pygame.K_e]}
 
 
 def generate(seed):
@@ -168,6 +173,120 @@ OV_FS = """#version 330
 uniform sampler2D tex; in vec2 uv; out vec4 f; void main(){ f = texture(tex, uv); }"""
 
 
+PORT = 25599
+SKIN_FILE = SAVE.parent.parent / "skin.png"
+
+
+def default_skin():
+    cells = [None] * 288
+    for y in range(24):
+        for x in range(12):
+            color = None
+            if y < 8 and 2 <= x < 10:
+                color = "#4a3020" if y < 2 else "#dda880"
+                if y == 4 and x in (4, 7):
+                    color = "#26324a"
+            elif 8 <= y < 16:
+                color = "#4f8f5a" if 3 <= x < 9 else "#dda880"
+            elif y >= 16 and 3 <= x < 9:
+                color = "#36445e"
+            cells[y * 12 + x] = color
+    return cells
+
+
+def load_skin():
+    try:
+        img = pygame.image.load(str(SKIN_FILE))
+        if img.get_size() != (12, 24):
+            return default_skin()
+        pixels = [img.get_at((x, y)) for y in range(24) for x in range(12)]
+        return ["#%02x%02x%02x" % (p.r, p.g, p.b) if p.a > 127 else None for p in pixels]
+    except (pygame.error, FileNotFoundError):
+        return default_skin()
+
+
+def rgb(color):
+    return tuple(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+def clean_skin(cells):
+    try:
+        assert len(cells) == 288
+        return [None if c is None else "#%02x%02x%02x" % tuple(round(v * 255) for v in rgb(c))
+                for c in cells]
+    except (AssertionError, TypeError, ValueError):
+        return default_skin()
+
+
+class Peer:
+    """One connection. Sending and receiving run in threads so the game never stalls."""
+
+    def __init__(self, sock, pid, inbox, limit):
+        sock.settimeout(None)
+        self.sock, self.pid, self.inbox, self.limit = sock, pid, inbox, limit
+        self.out = queue.Queue(2000)
+        threading.Thread(target=self.read, daemon=True).start()
+        threading.Thread(target=self.write, daemon=True).start()
+
+    def read(self):
+        try:
+            stream = self.sock.makefile("rb")
+            while True:
+                line = stream.readline(self.limit)
+                if not line.endswith(b"\n"):
+                    break
+                self.inbox.put((self.pid, json.loads(line)))
+        except (OSError, ValueError, RecursionError):
+            pass
+        self.inbox.put((self.pid, None))
+
+    def write(self):
+        try:
+            while True:
+                self.sock.sendall(self.out.get())
+        except OSError:
+            self.close()
+
+    def send(self, message):
+        try:
+            self.out.put_nowait((json.dumps(message) + "\n").encode())
+        except queue.Full:
+            self.close()
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def serve(inbox, peers):
+    server = socket.create_server(("", PORT))
+
+    def accept():
+        next_id = 1
+        while True:
+            sock, _ = server.accept()
+            if len(peers) >= 8:
+                sock.close()
+                continue
+            peers[next_id] = Peer(sock, next_id, inbox, 65536)
+            next_id += 1
+    threading.Thread(target=accept, daemon=True).start()
+
+
+def connect(address, hello, inbox):
+    try:
+        sock = socket.create_connection((address, PORT), timeout=8)
+        sock.sendall((json.dumps(hello) + "\n").encode())
+        line = sock.makefile("rb", buffering=0).readline(16_000_000)
+        welcome = json.loads(line)
+        assert welcome["t"] == "welcome", welcome.get("reason")
+    except (OSError, ValueError, KeyError, AssertionError) as error:
+        sys.exit(f"Could not join {address}: {error}")
+    return Peer(sock, 0, inbox, 1_000_000), welcome
+
+
 class Game:
     def __init__(self):
         os.environ["SDL_GRAB_KEYBOARD"] = "1"  # let Super+O reach the game
@@ -180,8 +299,20 @@ class Game:
         self.ctx = moderngl.create_context()
         self.prog = self.ctx.program(vertex_shader=VS, fragment_shader=FS)
 
+        def option(flag, fallback=None):
+            return sys.argv[sys.argv.index(flag) + 1] if flag in sys.argv[:-1] else fallback
+        self.join, self.hosting = option("--join"), "--host" in sys.argv
+        self.name = option("--name", "Player")[:16]
+        self.skin = load_skin()
+        self.inbox, self.peers, self.players = queue.Queue(), {}, {}
+        self.my_id, self.sent, welcome = 0, 0.0, None
         src = SAVE if SAVE.exists() else OLD_SAVE
-        data = json.loads(src.read_text()) if src.exists() else {}
+        data = json.loads(src.read_text()) if src.exists() and not self.join else {}
+        if self.join:
+            self.peers[0], welcome = connect(self.join, {
+                "t": "hello", "name": self.name, "skin": self.skin, "version": VERSION}, self.inbox)
+            self.my_id = welcome["id"]
+            data = {"seed": welcome["seed"], "edits": welcome["edits"], "mode": welcome["mode"]}
         self.seed = data.get("seed", random.randrange(10**9))
         self.edits = data.get("edits", {})
         self.world = generate(self.seed)
@@ -218,6 +349,13 @@ class Game:
         self.shot, self.quit = False, False
         self.started = time.time()
         self.icons = self.make_icons()
+        for pid, name, skin in (welcome["players"] if welcome else []):
+            self.add_player(pid, str(name)[:16], clean_skin(skin))
+        if self.hosting:
+            try:
+                serve(self.inbox, self.peers)
+            except OSError as error:
+                sys.exit(f"Could not host: {error}")
         self.grab(True)
 
     def grab(self, on):
@@ -300,13 +438,8 @@ class Game:
                 material = ("wood" if kind in (WOOD, PLANK) else
                             "soft" if kind in (TURF, SOIL, LEAF, SAND, 10) else "stone")
                 self.sound(material + ("place" if block else "break"))
-                self.world[cell] = block
-                self.edits[f"{x},{y},{z}"] = block
-                cx, cz = x // CHUNK, z // CHUNK
-                for a, b in {((x + i) // CHUNK, (z + j) // CHUNK)
-                             for i in (-1, 0, 1) for j in (-1, 0, 1)}:
-                    if 0 <= a < SIZE // CHUNK and 0 <= b < SIZE // CHUNK:
-                        self.rebuild(a, b)
+                self.apply(cell, block)
+                self.broadcast({"t": "edit", "edit": [*cell, block]})
                 return
             prev = cell
 
@@ -335,6 +468,7 @@ class Game:
         self.prog["eye"].value = tuple(eye)
         for _, vao in self.meshes.values():
             vao.render()
+        self.draw_players(proj @ view, eye)
         self.draw_hand(proj)
 
     @property
@@ -394,6 +528,9 @@ class Game:
         self.flying = self.flying and self.rules["flying"]
 
     def new_world(self):
+        if self.join or self.hosting:
+            self.message = "Not available in multiplayer"
+            return
         if not self.confirm:
             self.confirm = True
             self.message = "Click again to erase this world"
@@ -541,8 +678,16 @@ class Game:
                 text(self.font, NAMES[self.slot], (w // 2, h - 92))
             else:
                 surf.fill((10, 14, 18, 185))
-                if self.screen == "build":
-                    text(self.big, "Build", (w // 2, h // 2 - 190))
+                if self.screen in ("build", "inventory"):
+                    text(self.big, self.screen.title(), (w // 2, h // 2 - 190))
+                    if self.screen == "inventory":
+                        left = w // 2 - 420
+                        pygame.draw.rect(surf, (35, 42, 50), (left, h // 2 - 150, 160, 340))
+                        for n, color in enumerate(self.skin):
+                            if color:
+                                pygame.draw.rect(surf, pygame.Color(color), (
+                                    left + 20 + n % 12 * 10, h // 2 - 130 + n // 12 * 10, 10, 10))
+                        text(self.font, self.name, (left + 80, h // 2 + 140))
                     for n, block in enumerate(COLORS):
                         rect = pygame.Rect(0, 0, 100, 100)
                         rect.center = (w // 2 + (n % 4 - 1.5) * 112, h // 2 - 100 + n // 4 * 108)
@@ -569,6 +714,112 @@ class Game:
         self.ov_vao.render(moderngl.TRIANGLE_STRIP, vertices=4)
         self.ctx.disable(moderngl.BLEND)
 
+    def player_model(self, skin):
+        """The 12x24 skin, one little box per pixel."""
+        verts, px = [], 0.075
+        for n, color in enumerate(skin):
+            if not color:
+                continue
+            x, y = n % 12, n // 12
+            r, g, b = rgb(color)
+            origin = ((5 - x) * px, (23 - y) * px, -0.15)
+            for _, shade, corners in FACES:
+                for i in (0, 1, 2, 0, 2, 3):
+                    verts.extend([origin[0] + corners[i][0] * px, origin[1] + corners[i][1] * px,
+                                  origin[2] + corners[i][2] * 0.3,
+                                  r * shade, g * shade, b * shade, 0])
+        if not verts:
+            return None
+        vbo = self.ctx.buffer(np.array(verts, "f4").tobytes())
+        return vbo, self.ctx.vertex_array(self.prog, [(vbo, "3f 3f 1f", "pos", "color", "mat")])
+
+    def draw_players(self, viewproj, eye):
+        for p in self.players.values():
+            if not p["model"]:
+                continue
+            c, s = math.cos(-p["yaw"]), math.sin(-p["yaw"])
+            m = np.array([[c, 0, s, p["pos"][0]], [0, 1, 0, p["pos"][1]],
+                          [-s, 0, c, p["pos"][2]], [0, 0, 0, 1]])
+            self.prog["mvp"].write((viewproj @ m).T.astype("f4").tobytes())
+            self.prog["eye"].value = tuple((np.linalg.inv(m) @ (*eye, 1))[:3])
+            p["model"][1].render()
+
+    def add_player(self, pid, name, skin):
+        self.players[pid] = {"name": name, "skin": skin, "model": self.player_model(skin),
+                             "pos": [48.5, -10.0, 48.5], "yaw": 0.0}
+        self.message = f"{name} joined"
+
+    def broadcast(self, message, skip=None):
+        for pid, peer in list(self.peers.items()):
+            if pid != skip and (pid == 0 or pid in self.players):
+                peer.send(message)
+
+    def apply(self, cell, block):
+        x, y, z = cell
+        self.world[cell] = block
+        self.edits[f"{x},{y},{z}"] = block
+        for a, b in {((x + i) // CHUNK, (z + j) // CHUNK) for i in (-1, 0, 1) for j in (-1, 0, 1)}:
+            if 0 <= a < SIZE // CHUNK and 0 <= b < SIZE // CHUNK:
+                self.rebuild(a, b)
+
+    def network(self):
+        while not self.inbox.empty():
+            pid, msg = self.inbox.get()
+            if msg is None:
+                if self.join:
+                    self.peers.clear()
+                    self.players.clear()
+                    self.goto("pause")
+                    self.message = "Disconnected from the host"
+                else:
+                    self.peers.pop(pid, None)
+                    if self.players.pop(pid, None):
+                        self.broadcast({"t": "leave", "id": pid})
+                continue
+            try:
+                self.handle(pid, msg)
+            except (KeyError, TypeError, ValueError, IndexError):
+                if pid in self.peers:
+                    self.peers[pid].close()
+        if self.peers and time.time() - self.sent > 0.05:
+            self.sent = time.time()
+            self.broadcast({"t": "pos", "id": self.my_id, "pos": self.pos.tolist(),
+                            "yaw": self.yaw})
+
+    def handle(self, pid, msg):
+        kind, host = msg["t"], not self.join
+        who = pid if host else msg.get("id", 0)
+        if host and kind == "hello" and pid in self.peers and pid not in self.players:
+            if msg["version"] != VERSION:
+                self.peers[pid].send({"t": "no", "reason": f"the host runs version {VERSION}"})
+                return
+            name, skin = str(msg["name"])[:16], clean_skin(msg["skin"])
+            others = [[0, self.name, self.skin]] + [[i, p["name"], p["skin"]]
+                                                    for i, p in self.players.items()]
+            self.peers[pid].send({"t": "welcome", "id": pid, "seed": self.seed,
+                                  "edits": self.edits, "mode": self.mode, "players": others})
+            self.add_player(pid, name, skin)
+            self.broadcast({"t": "join", "id": pid, "name": name, "skin": skin}, skip=pid)
+        elif host and pid not in self.players:
+            return
+        elif kind == "join" and not host:
+            self.add_player(who, str(msg["name"])[:16], clean_skin(msg["skin"]))
+        elif kind == "leave" and not host:
+            self.players.pop(who, None)
+        elif kind == "pos" and who in self.players:
+            pos, yaw = [float(v) for v in msg["pos"]], float(msg["yaw"])
+            if len(pos) == 3 and all(map(math.isfinite, pos + [yaw])):
+                self.players[who].update(pos=pos, yaw=yaw)
+                if host:
+                    self.broadcast({"t": "pos", "id": pid, "pos": pos, "yaw": yaw}, skip=pid)
+        elif kind == "edit":
+            x, y, z, block = (int(v) for v in msg["edit"])
+            if (0 <= x < SIZE and 0 < y < HEIGHT and 0 <= z < SIZE
+                    and (block == AIR or block in COLORS)):
+                self.apply((x, y, z), block)
+                if host:
+                    self.broadcast({"t": "edit", "edit": [x, y, z, block]}, skip=pid)
+
     def draw_hand(self, proj):
         if self.hand_block != self.slot:
             self.hand_block = self.slot
@@ -582,7 +833,7 @@ class Game:
                 for i in (0, 1, 2, 0, 2, 3):
                     verts.extend([(corners[i][0] - 0.5) * 0.16, (corners[i][1] - 0.5) * 0.16,
                                   (corners[i][2] - 0.5) * 0.7,
-                                  0.87 * shade, 0.66 * shade, 0.50 * shade, 0])
+                                  *(v * shade for v in rgb(self.skin[15 * 12 + 1] or "#dda880")), 0])
             vbo = self.ctx.buffer(np.array(verts, "f4").tobytes())
             self.arm = (vbo, self.ctx.vertex_array(self.prog, [(vbo, "3f 3f 1f", "pos", "color", "mat")]))
         jab = math.sin(math.pi * self.swing / 0.2)
@@ -626,6 +877,8 @@ class Game:
         self.quit = True
 
     def save(self):
+        if self.join:
+            return
         SAVE.parent.mkdir(parents=True, exist_ok=True)
         tmp = SAVE.with_suffix(".tmp")
         tmp.write_text(json.dumps({"seed": self.seed, "edits": self.edits,
@@ -678,6 +931,8 @@ class Game:
                         code = ["mouse", e.button]
                 if code == self.binds["build"] and self.screen in (None, "build"):
                     self.open("build")
+                elif code == self.binds["inventory"] and self.screen in (None, "inventory"):
+                    self.open("inventory")
                 elif code and not self.screen:
                     if code in (self.binds["break"], self.binds["place"]):
                         self.swing = 0.2
@@ -709,6 +964,7 @@ class Game:
                     self.vy = max(self.vy - (10 if self.rules["moon"] else 24) * dt, -18)
                 self.move(1, self.vy * dt)
 
+            self.network()
             size = pygame.display.get_window_size()
             self.ctx.viewport = (0, 0, *size)
             self.draw(*size)
